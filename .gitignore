@@ -27,6 +27,9 @@
 __pycache__/
 *.py[cod]
 
+# Bridge diagnostics log (runtime output)
+/bridge-diag.log
+
 # Upstream metadata for the vendored engine; source files are committed directly
 vendor/doomgeneric/.git/
 vendor/doomgeneric/.git-upstream/
