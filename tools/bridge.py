@@ -82,13 +82,14 @@ class FrameParser:
 
     S_SYNC0, S_SYNC1, S_TYPE, S_LEN0, S_LEN1, S_PAYLOAD, S_CRC0, S_CRC1 = range(8)
 
-    def __init__(self):
+    def __init__(self, on_bad_crc=None):
         self.state = self.S_SYNC0
         self.frame_type = 0
         self.length = 0
         self.pos = 0
         self.payload = bytearray()
         self.crc = 0
+        self.on_bad_crc = on_bad_crc
 
     def feed(self, data: bytes):
         frames = []
@@ -134,18 +135,23 @@ class FrameParser:
 
             elif self.state == self.S_CRC0:
                 if byte != self.crc & 0xFF:
-                    self._log_bad_crc()
+                    self._crc_failed()
                     self.state = self.S_SYNC0
                 else:
                     self.state = self.S_CRC1
 
             elif self.state == self.S_CRC1:
                 if byte != (self.crc >> 8) & 0xFF:
-                    self._log_bad_crc()
+                    self._crc_failed()
                 else:
                     frames.append((self.frame_type, bytes(self.payload)))
                 self.state = self.S_SYNC0
         return frames
+
+    def _crc_failed(self):
+        self._log_bad_crc()
+        if self.on_bad_crc is not None:
+            self.on_bad_crc()
 
     @staticmethod
     def _log_bad_crc():
@@ -414,11 +420,39 @@ def main(argv=None):
 
     enable_windows_ansi()
     ser = serial.Serial(args.port, args.baud, timeout=0.2)
+    if IS_WINDOWS:
+        # At 3 Mbit/s a full ANSI repaint is ~80 KiB and RAW is ~20 KiB/frame.
+        # pyserial defaults to a 4 KiB RX buffer on Windows, which overflows as
+        # soon as the terminal write blocks and silently desyncs the delta stream.
+        try:
+            ser.set_buffer_size(rx_size=4 * 1024 * 1024, tx_size=65536)
+        except Exception:
+            pass
     sender = Sender(ser)
-    parser_frames = FrameParser()
+    raw_mode = args.mode == "raw"
+
+    # ANSI video is delta-encoded: the firmware only sends changed cells and
+    # never resends the rest. A single dropped/corrupt frame therefore leaves
+    # the terminal permanently out of sync (stuck or inverted colours) until a
+    # full repaint happens. Re-sending the mode frame makes the firmware clear
+    # its "previous cell" cache and emit a complete 80x50 screen next frame.
+    resync_lock = threading.Lock()
+    last_resync = [0.0]
+
+    def request_full_repaint():
+        now = time.monotonic()
+        with resync_lock:
+            if now - last_resync[0] < 0.5:
+                return
+            last_resync[0] = now
+        try:
+            sender.mode(raw_mode)
+        except Exception:
+            pass
+
+    parser_frames = FrameParser(on_bad_crc=request_full_repaint)
     palette = bytearray(768)
     terminal = RawTerminal()
-    raw_mode = args.mode == "raw"
 
     sender.mode(raw_mode)
     sys.stdout.write("\x1b[2J\x1b[H\x1b[?25l")
