@@ -90,6 +90,10 @@ class FrameParser:
         self.payload = bytearray()
         self.crc = 0
         self.on_bad_crc = on_bad_crc
+        # When the current frame started. A real frame is <=60000 bytes and
+        # completes in well under a second at 3 Mbit/s; if it does not, the
+        # length field was corrupted and we must abandon it (see reset_if_stalled).
+        self.frame_start = 0.0
 
     def feed(self, data: bytes):
         frames = []
@@ -97,6 +101,7 @@ class FrameParser:
             if self.state == self.S_SYNC0:
                 if byte == ESP_SYNC0:
                     self.state = self.S_SYNC1
+                    self.frame_start = time.monotonic()
 
             elif self.state == self.S_SYNC1:
                 if byte == ESP_SYNC1:
@@ -152,6 +157,29 @@ class FrameParser:
         self._log_bad_crc()
         if self.on_bad_crc is not None:
             self.on_bad_crc()
+
+    def reset_if_stalled(self, timeout: float = 1.5) -> bool:
+        """Abandon an incomplete frame that has been hanging too long.
+
+        A corrupted length field can make the parser wait for up to 65535
+        payload bytes. On a static screen (e.g. the main menu) the firmware
+        emits only a few delta bytes per keypress, so the bogus payload never
+        fills, no CRC check is ever reached, no bad_crc is reported, and the
+        display freezes permanently. A legitimate frame never takes this long,
+        so treat an over-time frame as a wire error, resync to the next SYNC
+        marker, and ask for a full repaint.
+        """
+        if self.state == self.S_SYNC0:
+            return False
+        if time.monotonic() - self.frame_start <= timeout:
+            return False
+        sys.stderr.write("[bridge] frame stalled, resyncing\r\n")
+        self.state = self.S_SYNC0
+        self.pos = 0
+        self.payload = bytearray()
+        if self.on_bad_crc is not None:
+            self.on_bad_crc()
+        return True
 
     @staticmethod
     def _log_bad_crc():
@@ -466,27 +494,29 @@ def main(argv=None):
     def reader():
         while not stop.is_set():
             data = ser.read(4096)
-            if not data:
-                continue
-            for frame_type, payload in parser_frames.feed(data):
-                if frame_type == FRAME_HELLO:
-                    if len(payload) >= 6:
-                        sys.stderr.write(f"[bridge] firmware: {payload[:6].decode('ascii', 'replace')}\r\n")
-                elif frame_type == FRAME_LOG:
-                    sys.stderr.write("[doom] " + payload.decode("utf-8", "replace") + "\r\n")
-                elif frame_type == FRAME_PALETTE:
-                    palette[:] = payload[:768]
-                    terminal.set_palette(bytes(palette))
-                elif frame_type == FRAME_ANSI:
-                    if not raw_mode:
-                        sys.stdout.buffer.write(payload)
-                        sys.stdout.buffer.flush()
-                elif frame_type == FRAME_RAW:
-                    if raw_mode:
-                        if args.raw_out:
-                            write_ppm(args.raw_out, payload, bytes(palette))
-                        if not args.no_display:
-                            terminal.draw(payload)
+            if data:
+                for frame_type, payload in parser_frames.feed(data):
+                    if frame_type == FRAME_HELLO:
+                        if len(payload) >= 6:
+                            sys.stderr.write(f"[bridge] firmware: {payload[:6].decode('ascii', 'replace')}\r\n")
+                    elif frame_type == FRAME_LOG:
+                        sys.stderr.write("[doom] " + payload.decode("utf-8", "replace") + "\r\n")
+                    elif frame_type == FRAME_PALETTE:
+                        palette[:] = payload[:768]
+                        terminal.set_palette(bytes(palette))
+                    elif frame_type == FRAME_ANSI:
+                        if not raw_mode:
+                            sys.stdout.buffer.write(payload)
+                            sys.stdout.buffer.flush()
+                    elif frame_type == FRAME_RAW:
+                        if raw_mode:
+                            if args.raw_out:
+                                write_ppm(args.raw_out, payload, bytes(palette))
+                            if not args.no_display:
+                                terminal.draw(payload)
+            # Runs even on empty reads, so a frame left hanging mid-payload is
+            # abandoned even when the link goes completely quiet.
+            parser_frames.reset_if_stalled()
 
     thread = threading.Thread(target=reader, daemon=True)
     thread.start()
