@@ -22,6 +22,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 
 IS_WINDOWS = os.name == "nt"
 
@@ -82,7 +83,7 @@ class FrameParser:
 
     S_SYNC0, S_SYNC1, S_TYPE, S_LEN0, S_LEN1, S_PAYLOAD, S_CRC0, S_CRC1 = range(8)
 
-    def __init__(self, on_bad_crc=None):
+    def __init__(self, on_bad_crc=None, on_stall=None):
         self.state = self.S_SYNC0
         self.frame_type = 0
         self.length = 0
@@ -90,6 +91,7 @@ class FrameParser:
         self.payload = bytearray()
         self.crc = 0
         self.on_bad_crc = on_bad_crc
+        self.on_stall = on_stall
         # When the current frame started. A real frame is <=60000 bytes and
         # completes in well under a second at 3 Mbit/s; if it does not, the
         # length field was corrupted and we must abandon it (see reset_if_stalled).
@@ -177,8 +179,9 @@ class FrameParser:
         self.state = self.S_SYNC0
         self.pos = 0
         self.payload = bytearray()
-        if self.on_bad_crc is not None:
-            self.on_bad_crc()
+        cb = self.on_stall if self.on_stall is not None else self.on_bad_crc
+        if cb is not None:
+            cb()
         return True
 
     @staticmethod
@@ -444,6 +447,9 @@ def main(argv=None):
     parser.add_argument("--mode", choices=("ansi", "raw"), default="ansi")
     parser.add_argument("--raw-out", help="Write each RAW frame as PPM to this path ('-' for stdout)")
     parser.add_argument("--no-display", action="store_true", help="Do not locally display RAW frames")
+    parser.add_argument("--log", help="Append a diagnostic heartbeat/event log to this file")
+    parser.add_argument("--repaint-idle", type=float, default=4.0,
+                        help="Force a full repaint after this many idle seconds (0 disables)")
     args = parser.parse_args(argv)
 
     enable_windows_ansi()
@@ -458,6 +464,29 @@ def main(argv=None):
             pass
     sender = Sender(ser)
     raw_mode = args.mode == "raw"
+
+    # Optional diagnostics: a heartbeat + event log that survives a freeze so we
+    # can tell whether the device stopped sending, the reader thread died, or the
+    # terminal stopped accepting output (write_blocked keeps climbing).
+    log_fp = None
+    if args.log:
+        try:
+            log_fp = open(args.log, "a", encoding="utf-8", buffering=1)
+        except Exception as exc:
+            sys.stderr.write(f"[bridge] cannot open log {args.log}: {exc}\r\n")
+    log_lock = threading.Lock()
+
+    def log(msg):
+        if log_fp is None:
+            return
+        with log_lock:
+            log_fp.write(time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d} {msg}\n")
+
+    stats = {"frames": 0, "cells": 0, "bytes": 0, "hellos": 0, "crc": 0, "stalls": 0}
+    last_frame = [time.monotonic()]
+    writing_since = [0.0]
+    reader_alive = threading.Event()
+    reader_alive.set()
 
     # ANSI video is delta-encoded: the firmware only sends changed cells and
     # never resends the rest. A single dropped/corrupt frame therefore leaves
@@ -478,7 +507,17 @@ def main(argv=None):
         except Exception:
             pass
 
-    parser_frames = FrameParser(on_bad_crc=request_full_repaint)
+    def on_crc():
+        stats["crc"] += 1
+        log("event: bad CRC -> full repaint")
+        request_full_repaint()
+
+    def on_stall():
+        stats["stalls"] += 1
+        log("event: frame stalled -> full repaint")
+        request_full_repaint()
+
+    parser_frames = FrameParser(on_bad_crc=on_crc, on_stall=on_stall)
     palette = bytearray(768)
     terminal = RawTerminal()
 
@@ -488,38 +527,87 @@ def main(argv=None):
     sys.stderr.write(f"[bridge] {args.port} @ {args.baud}, mode={args.mode}\r\n")
     sys.stderr.write("[bridge] WASD/arrows move, Q/E strafe, Space fire, F use, "
                      "Esc menu, Ctrl+C exit\r\n")
+    log(f"=== bridge start port={args.port} baud={args.baud} mode={args.mode} ===")
+    if log_fp is not None:
+        sys.stderr.write(f"[bridge] diagnostics -> {args.log} (send this after a freeze)\r\n")
 
     stop = threading.Event()
 
+    def dispatch(frame_type, payload):
+        if frame_type == FRAME_HELLO:
+            stats["hellos"] += 1
+            if len(payload) >= 6:
+                sys.stderr.write(f"[bridge] firmware: {payload[:6].decode('ascii', 'replace')}\r\n")
+                log("event: HELLO (device boot/handshake)")
+        elif frame_type == FRAME_LOG:
+            sys.stderr.write("[doom] " + payload.decode("utf-8", "replace") + "\r\n")
+        elif frame_type == FRAME_PALETTE:
+            palette[:] = payload[:768]
+            terminal.set_palette(bytes(palette))
+        elif frame_type == FRAME_ANSI:
+            if not raw_mode:
+                gap = time.monotonic() - last_frame[0]
+                if gap > 1.5:
+                    log(f"event: frame after {gap:.1f}s gap")
+                last_frame[0] = time.monotonic()
+                stats["frames"] += 1
+                stats["cells"] += payload.count(b"\xe2\x96\x80")
+                writing_since[0] = time.monotonic()
+                try:
+                    sys.stdout.buffer.write(payload)
+                    sys.stdout.buffer.flush()
+                finally:
+                    writing_since[0] = 0.0
+        elif frame_type == FRAME_RAW:
+            if raw_mode:
+                if args.raw_out:
+                    write_ppm(args.raw_out, payload, bytes(palette))
+                if not args.no_display:
+                    terminal.draw(payload)
+
     def reader():
-        while not stop.is_set():
-            data = ser.read(4096)
-            if data:
-                for frame_type, payload in parser_frames.feed(data):
-                    if frame_type == FRAME_HELLO:
-                        if len(payload) >= 6:
-                            sys.stderr.write(f"[bridge] firmware: {payload[:6].decode('ascii', 'replace')}\r\n")
-                    elif frame_type == FRAME_LOG:
-                        sys.stderr.write("[doom] " + payload.decode("utf-8", "replace") + "\r\n")
-                    elif frame_type == FRAME_PALETTE:
-                        palette[:] = payload[:768]
-                        terminal.set_palette(bytes(palette))
-                    elif frame_type == FRAME_ANSI:
-                        if not raw_mode:
-                            sys.stdout.buffer.write(payload)
-                            sys.stdout.buffer.flush()
-                    elif frame_type == FRAME_RAW:
-                        if raw_mode:
-                            if args.raw_out:
-                                write_ppm(args.raw_out, payload, bytes(palette))
-                            if not args.no_display:
-                                terminal.draw(payload)
-            # Runs even on empty reads, so a frame left hanging mid-payload is
-            # abandoned even when the link goes completely quiet.
-            parser_frames.reset_if_stalled()
+        try:
+            while not stop.is_set():
+                data = ser.read(4096)
+                if data:
+                    stats["bytes"] += len(data)
+                    for frame_type, payload in parser_frames.feed(data):
+                        try:
+                            dispatch(frame_type, payload)
+                        except Exception:
+                            log("event: frame handler exception\n" + traceback.format_exc())
+                # Runs even on empty reads, so a frame left hanging mid-payload is
+                # abandoned even when the link goes completely quiet.
+                parser_frames.reset_if_stalled()
+        except Exception:
+            reader_alive.clear()
+            tb = traceback.format_exc()
+            sys.stderr.write("[bridge] READER THREAD CRASHED:\r\n" + tb + "\r\n")
+            log("event: READER THREAD CRASHED\n" + tb)
 
     thread = threading.Thread(target=reader, daemon=True)
     thread.start()
+
+    def watchdog():
+        last_repaint = [time.monotonic()]
+        while not stop.wait(1.0):
+            now = time.monotonic()
+            idle = now - last_frame[0]
+            blocked = (now - writing_since[0]) if writing_since[0] else 0.0
+            log(f"hb frames={stats['frames']} cells={stats['cells']} bytes={stats['bytes']} "
+                f"hello={stats['hellos']} crc={stats['crc']} stall={stats['stalls']} "
+                f"idle={idle:.1f}s write_blocked={blocked:.1f}s reader_alive={reader_alive.is_set()}")
+            # Self-healing: if the device is quiet for a while but the reader is
+            # alive, force a full repaint. On a static screen this is invisible
+            # (identical pixels); if the display had desynced it recovers instead
+            # of staying frozen forever. Skipped once the reader thread is dead
+            # (nothing can be received then) and in RAW mode.
+            if (not raw_mode and args.repaint_idle > 0 and reader_alive.is_set()
+                    and idle >= args.repaint_idle and now - last_repaint[0] >= args.repaint_idle):
+                last_repaint[0] = now
+                log(f"watchdog: no frame for {idle:.1f}s -> forcing full repaint")
+                request_full_repaint()
+    threading.Thread(target=watchdog, daemon=True).start()
 
     old_termios = None
     try:
@@ -548,6 +636,12 @@ def main(argv=None):
         enable_windows_ansi()
         sys.stdout.write("\x1b[?25h\x1b[0m\x1b[2J\x1b[H")
         sys.stdout.flush()
+        log("=== bridge stop ===")
+        if log_fp is not None:
+            try:
+                log_fp.close()
+            except Exception:
+                pass
         ser.close()
     return 0
 
